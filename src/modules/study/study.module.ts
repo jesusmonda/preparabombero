@@ -8,5 +8,6 @@ import { StudyService } from './study.service';
   imports: [QuizModule],
   controllers: [StudyController],
   providers: [StudyService, PrismaService],
+  exports: [StudyService],
 })
 export class StudyModule {}

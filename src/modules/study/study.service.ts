@@ -1,5 +1,5 @@
 import { HttpException, HttpStatus, Injectable, Logger } from '@nestjs/common';
-import { StudyPlanSessionType, StudyPlanTopicType } from '@prisma/client';
+import { Prisma, StudyPlanSessionType, StudyPlanTopicType } from '@prisma/client';
 import { PrismaService } from 'src/common/services/database.service';
 import { QuizService } from '../quiz/quiz.service';
 import { CreateStudyDto, UpdateStudyDto } from './dto/study.dto';
@@ -353,7 +353,8 @@ export class StudyService {
     );
   }
 
-  async update(userId, dto: UpdateStudyDto) {
+  async update(userId, dto: UpdateStudyDto, transaction?: Prisma.TransactionClient) {
+    const db = transaction ?? this.prisma;
     this.logger.log(
       `Actualizando plan: usuario=${userId}, ` +
         `estimateExamDate=${dto.estimateExamDate}`,
@@ -381,7 +382,7 @@ export class StudyService {
       );
     }
 
-    const user = await this.prisma.user.findUnique({
+    const user = await db.user.findUnique({
       where: { id: userId },
       select: { id: true, studyPlanId: true },
     });
@@ -397,7 +398,7 @@ export class StudyService {
       );
     }
 
-    const studyPlan = await this.prisma.studyPlan.findUnique({
+    const studyPlan = await db.studyPlan.findUnique({
       where: { id: user.studyPlanId },
       include: {
         studyPlanTopics: {
@@ -440,7 +441,7 @@ export class StudyService {
       );
     }
 
-    const preservedSessions = await this.prisma.studyPlanSession.findMany({
+    const preservedSessions = await db.studyPlanSession.findMany({
       where: {
         userId,
         studyPlanId: user.studyPlanId,
@@ -498,6 +499,7 @@ export class StudyService {
           studyPlan.studyPlanTopics,
           sequence,
           topics.territorial,
+          db,
         )
       : null;
 
@@ -509,8 +511,7 @@ export class StudyService {
         `examen=${examDate.toISOString()}`,
     );
 
-    const updated = await this.prisma.$transaction(
-      async (tx) => {
+    const regenerate = async (tx: Prisma.TransactionClient) => {
         const deleted = await tx.studyPlanSession.deleteMany({
           where: {
             userId,
@@ -536,12 +537,10 @@ export class StudyService {
           deletedSessions: deleted.count,
           ...created,
         };
-      },
-      {
-        maxWait: 10000,
-        timeout: 120000,
-      },
-    );
+      };
+    const updated = transaction
+      ? await regenerate(transaction)
+      : await this.prisma.$transaction(regenerate, { maxWait: 10000, timeout: 120000 });
 
     this.logger.log(
       `Plan actualizado: usuario=${userId}, ` +
@@ -549,6 +548,17 @@ export class StudyService {
         `sesiones creadas=${updated.sessionsCreated}, ` +
         `quizzes creados=${updated.quizzesCreated}`,
     );
+  }
+
+  async refreshFutureQuizzesAfterPurchase(tx: Prisma.TransactionClient, userId: number) {
+    const user = await tx.user.findUnique({
+      where: { id: userId },
+      select: { studyPlanId: true, examEstimatedDate: true },
+    });
+    if (!user?.studyPlanId || !user.examEstimatedDate ||
+        this.day(user.examEstimatedDate) <= this.day(new Date())) return;
+
+    await this.update(userId, { estimateExamDate: user.examEstimatedDate.getTime() }, tx);
   }
 
   private async createPlanSessions(tx, userId, studyPlanId, sessions, pools) {
@@ -878,6 +888,7 @@ export class StudyService {
     studyPlanTopics,
     thematicStudyPlanTopicIds,
     territorialStudyPlanTopicIds,
+    db: Prisma.TransactionClient = this.prisma,
   ) {
     const topicIdsByStudyPlanTopic = (studyPlanTopicId) =>
       studyPlanTopics.find(({ id }) => id === studyPlanTopicId)?.topicId ?? [];
@@ -907,13 +918,13 @@ export class StudyService {
       );
     }
 
-    const purchasedPacks = await this.prisma.userPack.findMany({
+    const purchasedPacks = await db.userPack.findMany({
       where: { userId: Number(userId) },
       select: { packId: true },
     });
     const purchasedPackIds = purchasedPacks.map(({ packId }) => packId);
 
-    const quizzes = await this.prisma.quiz.findMany({
+    const quizzes = await db.quiz.findMany({
       where: {
         topicId: { in: [...allDescendantIds].map(Number) },
         OR: [

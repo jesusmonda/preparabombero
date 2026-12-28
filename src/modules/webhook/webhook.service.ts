@@ -2,13 +2,14 @@ import { Injectable } from '@nestjs/common';
 import { UserNotSensitive } from 'src/common/interfaces/user.interface';
 import { PrismaService } from 'src/common/services/database.service';
 import Stripe from 'stripe';
+import { StudyService } from '../study/study.service';
 
 @Injectable()
 export class WebhookService {
 
   stripe: Stripe;
 
-  constructor(private prisma: PrismaService) {
+  constructor(private prisma: PrismaService, private studyService: StudyService) {
     this.stripe = new Stripe(process.env.STRIPE_SECRET, {
       apiVersion: '2024-06-20',
     });
@@ -88,19 +89,21 @@ export class WebhookService {
       throw new Error('El usuario del checkout no existe');
     }
 
-    const userPack = await this.prisma.userPack.upsert({
-      where: {
-        userId_packId: {
-          userId,
-          packId,
-        },
-      },
-      update: {},
-      create: {
-        userId,
-        packId,
-      },
-    });
+    const userPack = await this.prisma.$transaction(async (tx) => {
+      // Serializa compras simultáneas del mismo usuario antes de recalcular.
+      await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${userId} FOR UPDATE`;
+      const where = { userId_packId: { userId, packId } };
+      const existing = await tx.userPack.findUnique({ where });
+      if (existing) return existing;
+
+      const purchasedPack = await tx.userPack.upsert({
+        where,
+        update: {},
+        create: { userId, packId },
+      });
+      await this.studyService.refreshFutureQuizzesAfterPurchase(tx, userId);
+      return purchasedPack;
+    }, { maxWait: 10000, timeout: 120000 });
 
     return { received: true, processed: true, userPackId: userPack.id };
   }
